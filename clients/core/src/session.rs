@@ -41,6 +41,9 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// `--listen`: declare the `say.stream` capability so the brain streams
+    /// `say.partial` (the words of a say line while the model writes them).
+    pub say_stream: bool,
 }
 
 impl ClientConfig {
@@ -54,6 +57,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            say_stream: false,
         }
     }
 }
@@ -271,6 +275,9 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Event lines for `--listen`: one JSON object per event, drained by the
+    /// runner and printed on stdout (the gateway forwards them to the phone).
+    events: VecDeque<String>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
     /// The id of the last command this client ran (`ax_focus.after_cmd`).
@@ -328,6 +335,7 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            events: VecDeque::new(),
             refusals: Vec::new(),
             last_ran: None,
             last_ran_at: None,
@@ -398,6 +406,10 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.say_stream {
+            // `--listen`: the brain streams `say.partial` (words so far).
+            capabilities.push("say.stream".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -475,6 +487,48 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// A transcript the caller's own speech-to-text made (the `--listen`
+    /// gateway forwards the phone's words): the brain handles it as speech —
+    /// noise tags dropped, a stop word stops the task, the pointer is kept.
+    pub fn send_spoken(&mut self, text: &str) -> Result<(), String> {
+        self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text, "spoken": true }))
+    }
+
+    /// Stop the running task without ending the session (`/stop` from the
+    /// gateway): the same `computer.input.nack` with scope escape that Esc
+    /// twice sends, without setting `stopped` — the session keeps listening.
+    pub fn request_stop(&mut self) -> Result<(), String> {
+        let released = self.release_input();
+        self.wake = None;
+        let at = self.now();
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: stopped by the user".into()),
+            observed: None,
+        }));
+        let nack = InputNack {
+            scope: NackScope::Escape,
+            cmd_ids,
+            released,
+        };
+        self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()?;
+        Ok(())
+    }
+
+    /// Event lines collected since the last call (`--listen` prints them as
+    /// one JSON object per line on stdout).
+    pub fn take_events(&mut self) -> Vec<String> {
+        self.events.drain(..).collect()
+    }
+
+    fn event_line(&mut self, value: Value) {
+        self.events.push_back(value.to_string());
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -646,18 +700,41 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.event_line(json!({"ev": "label", "label": l.label}));
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
-            BrainEvent::Error(e) => self
-                .log
-                .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message))),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                self.event_line(json!({"ev": "say", "text": s.text}));
+            }
+            BrainEvent::SayPartial(p) => {
+                // Words of a `say` line so far (cumulative); the `say` that
+                // follows carries the whole line.
+                self.event_line(json!({
+                    "ev": "say.partial",
+                    "text": p.text,
+                    "withdrawn": p.withdrawn,
+                }));
+            }
+            BrainEvent::Error(e) => {
+                self.log
+                    .push(without_typed_text(&format!("brain error {}: {}", e.code, e.message)));
+                self.event_line(json!({"ev": "error", "code": e.code, "message": e.message}));
+            }
             BrainEvent::Commands(c) => {
+                let lines: Vec<&str> = c.cmds.iter().map(|x| x.line.as_str()).collect();
+                self.event_line(json!({"ev": "commands", "lines": lines}));
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
+                self.event_line(json!({
+                    "ev": "confirm.request",
+                    "confirm_id": r.confirm_id,
+                    "summary": without_typed_text(&r.summary),
+                    "approved": approved,
+                }));
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
                 self.send(
@@ -696,7 +773,22 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                let mut v = json!({
+                    "ev": "task.updated",
+                    "task_id": t.task_id,
+                    "state": t.state,
+                    "title": t.title,
+                });
+                if let Some(notes) = &t.notes {
+                    v["notes"] = notes.clone();
+                }
+                if let Some(origin) = &t.origin {
+                    v["origin"] = json!(origin);
+                }
+                self.event_line(v);
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }

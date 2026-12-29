@@ -40,6 +40,12 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Stay in the session after the first task and take instructions from
+    /// stdin, one per line (`/stop`, `/spoken TEXT`, `/text TEXT`, `/quit`).
+    /// Prints one JSON event per line on stdout (`say`, `say.partial`,
+    /// `task.updated`, `commands`, `label`, `error`, `confirm.request`).
+    /// Exits when stdin closes (the process that started it went away).
+    pub listen: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +58,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        listen: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,6 +78,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--listen" => a.listen = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -123,8 +131,10 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
+--listen keeps the session open and reads instructions from stdin, one per line
+  (/stop, /spoken TEXT, /text TEXT, /quit), printing one JSON event per line.
 --fake uses a simulated desktop. It does not select an offline model.";
 
 /// Handle help and argument errors before opening any desktop backend.
@@ -270,6 +280,7 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.hide_password_managers = !a.show_password_managers;
+    cfg.say_stream = a.listen;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {
@@ -294,7 +305,7 @@ pub fn run_with_output(
         };
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
-    let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
+    let windows_probe = a.fake && a.text.is_none() && !a.listen && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
@@ -317,11 +328,14 @@ pub fn run_with_output(
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
-    // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    // Wayland, the screen-share dialog) is even opened. `--listen` is a bare
+    // launch that keeps the session: it sends the first frame below and then
+    // takes instructions from stdin.
+    if a.text.is_none() && !a.listen {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
+    let text = a.text.as_deref();
     // The brain has no key for its model: say how to fix it first, before the
     // consent question and the first capture (public #2555), instead of only
     // after both. The run goes on: instant commands ("scroll down", "type
@@ -349,9 +363,18 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
-    let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    if let Some(text) = text {
+        c.send_text(text)?;
+    }
+    let outcome = if a.listen {
+        // `--listen`: ready line for the gateway, then instructions from stdin
+        // until stdin closes, the brain closes, or Esc twice is pressed.
+        output(serde_json::json!({"ev": "listen.ready", "session": created.session}).to_string());
+        serve_listen(&mut c, &mut output)
+    } else {
+        let start = Instant::now();
+        wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -479,6 +502,130 @@ impl OwnTask {
             None => {
                 self.0 = Some(t.task_id.clone());
                 true
+            }
+        }
+    }
+}
+
+/// `--listen`: stay in the session after the first task and take instructions
+/// from stdin, one per line, printing one JSON event per line on stdout.
+///
+/// Lines (trimmed, empty lines ignored):
+///   TEXT            a task, sent as `input.text.append {text}` (typing)
+///   /spoken TEXT    a transcript the caller's own speech-to-text made
+///                   (`input.text.append {text, spoken:true}`: stop words stop,
+///                   noise tags are dropped — the same path as speech)
+///   /stop           stop the running task, keep the session (nack, scope escape)
+///   /quit           leave (same as closing stdin)
+///
+/// `Ok` when stdin closes (the gateway that started us went away), `/quit`,
+/// Esc twice (local stop), or the brain closes the session; an error when the
+/// connection fails.
+pub fn serve_listen<T: Transport>(c: &mut Client<T>, emit: &mut dyn FnMut(String)) -> Result<(), String> {
+    use std::io::BufRead;
+    use std::sync::mpsc::{self, TryRecvError};
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) => {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Allow one repaint at the 4 fps cadence of the Swift and Python clients.
+    const REPAINT: Duration = Duration::from_millis(250);
+    const PERIOD: Duration = Duration::from_secs(1);
+    let start = Instant::now();
+    let elapsed = || start.elapsed();
+    let mut response: Option<Duration> = None;
+    let mut regular = PERIOD;
+    let mut last_frame = Duration::ZERO;
+    loop {
+        for line in c.take_events() {
+            emit(line);
+        }
+        loop {
+            match rx.try_recv() {
+                Ok(line) => {
+                    let s = line.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    if s == "/quit" {
+                        return Ok(());
+                    }
+                    if s == "/stop" {
+                        c.request_stop()?;
+                        continue;
+                    }
+                    if let Some(rest) = s.strip_prefix("/spoken ") {
+                        let rest = rest.trim();
+                        if !rest.is_empty() {
+                            c.send_spoken(rest)?;
+                        }
+                        continue;
+                    }
+                    if let Some(rest) = s.strip_prefix("/text ") {
+                        let rest = rest.trim();
+                        if !rest.is_empty() {
+                            c.send_text(rest)?;
+                        }
+                        continue;
+                    }
+                    c.send_text(s)?;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        let due = response
+            .unwrap_or(regular)
+            .min(regular.saturating_add(REPAINT))
+            .max(last_frame.saturating_add(REPAINT));
+        let timeout = due.saturating_sub(now).min(Duration::from_millis(100));
+        let _event = c.pump(timeout)?;
+        for line in c.take_events() {
+            emit(line);
+        }
+        if c.stopped() {
+            return Ok(());
+        }
+        let now = elapsed();
+        let actions = c.take_background_actions();
+        if actions != 0 {
+            // In a burst the first visible change can belong to the preceding
+            // command. Give the last one a second frame interval to show up.
+            let delay = if actions > 1 || response.is_some() {
+                REPAINT * 2
+            } else {
+                REPAINT
+            };
+            response = Some(now.saturating_add(delay));
+        }
+        if now >= due {
+            c.poll_user()?;
+            if c.stopped() {
+                return Ok(());
+            }
+            c.capture_once()?;
+            // A regular capture may have preceded the last action's repaint.
+            response = response.filter(|at| *at > now);
+            last_frame = elapsed();
+            if now >= regular {
+                regular = last_frame.saturating_add(PERIOD);
             }
         }
     }

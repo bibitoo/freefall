@@ -478,6 +478,15 @@ pub struct Say {
     pub text: String,
 }
 
+/// `say.partial`: the words of a `say` line so far (display only; the complete
+/// `say` follows). Sent only to clients whose capabilities include `say.stream`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SayPartial {
+    pub text: String,
+    #[serde(default)]
+    pub withdrawn: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ErrorEvent {
     pub code: String,
@@ -500,6 +509,10 @@ pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
     pub title: String,
+    /// The task's notes (what it ended with). Free-form on the wire; kept as
+    /// JSON so a `--listen` client can print them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<Value>,
     /// "user" for a task the user started, "model" for one the model added.
     /// Missing from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -514,6 +527,7 @@ pub enum BrainEvent {
     Commands(Commands),
     ConfirmRequest(ConfirmRequest),
     Say(Say),
+    SayPartial(SayPartial),
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
@@ -542,6 +556,7 @@ impl BrainEvent {
             }
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
+            ev::SAY_PARTIAL => BrainEvent::SayPartial(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
