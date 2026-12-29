@@ -91,7 +91,9 @@ class Bridge:
         self.tasks: dict[str, dict] = {}
         self._partial = ""          # say.partial 累计文本（brain 给的是"目前全文"）
         self._restarts = 0
+        self._fail = 0              # 连续未就绪次数（看门狗退避 + state 里可见）
         self._stopping = False
+        self._watcher: threading.Thread | None = None
         self.stdout_tail: list[str] = []
 
     # ---- 生命周期
@@ -104,10 +106,24 @@ class Bridge:
         return cmd
 
     def start(self) -> None:
+        """拉起客户端 + （只起一个）看门狗线程；看门狗是唯一的重拉者。
+
+        早先的写法是"每次客户端退出就新起一个重启线程"：客户端启动即退出时线程会雪崩
+        （实测 restarts 冲到 3550，网关被拖垮、/health 都超时）。现在只有一个看门狗，
+        退避 1→10s，失败次数和客户端最后几行输出都打出来、也放进 /v1/direct/state。
+        """
+        self._stopping = False
+        self._spawn_client()
+        if self._watcher is None or not self._watcher.is_alive():
+            self._watcher = threading.Thread(target=self._watch, daemon=True)
+            self._watcher.start()
+
+    def _spawn_client(self) -> None:
         with self.lock:
             self.ready = False
             self.session = None
             self._partial = ""
+        self.stdout_tail = []
         try:
             self.proc = subprocess.Popen(
                 self.command(),
@@ -138,12 +154,12 @@ class Bridge:
                     self._raw_line(line)
         finally:
             code = proc.poll()
-            log(f"客户端退出 code={code}")
+            log(f"客户端退出 code={code}；最后输出: "
+                + " | ".join(self.stdout_tail[-4:])[:400])
             with self.lock:
-                self.ready = False
-                self._notify_ev_locked({"ev": "bridge.exited", "code": code})
-            if not self._stopping:
-                threading.Thread(target=self._respawn, daemon=True).start()
+                if proc is self.proc:
+                    self.ready = False
+                    self._notify_ev_locked({"ev": "bridge.exited", "code": code})
 
     def _raw_line(self, line: str) -> None:
         self.stdout_tail.append(line)
@@ -151,16 +167,35 @@ class Bridge:
         if line.startswith("session ") and self.session is None:
             self.session = line.split()[1] if len(line.split()) > 1 else None
 
-    def _respawn(self) -> None:
+    def _watch(self) -> None:
+        """唯一的重拉者：客户端不在（退出 / 起不来）才重拉，退避 1→10s。"""
         while not self._stopping:
-            self._restarts += 1
-            time.sleep(min(5.0, 0.5 * self._restarts))
+            time.sleep(0.5)
+            p = self.proc
+            if p is not None and p.poll() is None:
+                if self.ready:
+                    self._fail = 0
+                continue
             if self._stopping:
-                return
-            self.start()
-            time.sleep(2.0)
-            if self.ready:
-                return
+                break
+            self._fail += 1
+            self._restarts += 1
+            delay = min(10.0, 1.0 + self._fail)
+            log(f"客户端不在（连续第 {self._fail} 次），{delay:.0f}s 后重拉；"
+                "最后输出: " + " | ".join(self.stdout_tail[-3:])[:300])
+            left = delay
+            while left > 0 and not self._stopping:
+                time.sleep(min(0.5, left))
+                left -= 0.5
+            if self._stopping:
+                break
+            self._spawn_client()
+            # 给新客户端最多 20s 变 ready（brain 冷启动可能要几秒）
+            t0 = time.monotonic()
+            while not self._stopping and time.monotonic() - t0 < 20 and not self.ready:
+                if self.proc is not None and self.proc.poll() is not None:
+                    break
+                time.sleep(0.25)
 
     def stop_client(self) -> None:
         self._stopping = True
@@ -291,6 +326,8 @@ class Bridge:
                 "tasks": list(self.tasks.values())[-8:],
                 "pid": self.proc.pid if self.proc else None,
                 "restarts": self._restarts,
+                "consecutive_fail": self._fail,
+                "last_output": self.stdout_tail[-4:],
                 "seq": self.seq,
             }
 
