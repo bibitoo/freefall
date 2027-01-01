@@ -328,4 +328,15 @@ impl Accessibility for WinAx {
         .map_err(err("act"))?;
         Ok(act.via())
     }
+
+    fn focused_is_secure(&mut self) -> bool {
+        // `--allow-any` has no bound app to read: the system's focused element
+        // tells whether keys would land in a password field. Any failure (no
+        // focus, a refused cross-process read) counts as a password field.
+        // SAFETY: a live read on this thread's UIA client.
+        match unsafe { self.uia.GetFocusedElement() } {
+            Ok(el) => unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(true),
+            Err(_) => true,
+        }
+    }
 }

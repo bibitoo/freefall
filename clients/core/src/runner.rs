@@ -46,6 +46,17 @@ pub struct Args {
     /// `task.updated`, `commands`, `label`, `error`, `confirm.request`).
     /// Exits when stdin closes (the process that started it went away).
     pub listen: bool,
+    /// `--allow-any`: Background acts on any app on screen (no `--private`
+    /// binding, full-screen capture), except the apps in `blocked_apps`.
+    pub any_app: bool,
+    /// `--approve-confirmations`: a headless run answers the brain's
+    /// `confirm.request` with yes instead of the default no. For the hub,
+    /// where no user can answer in time; the brain still applies its own
+    /// rules first, and the blocked-app list still refuses system apps.
+    pub approve_confirmations: bool,
+    /// `--block-app NAME` (repeatable): apps `--allow-any` never captures or
+    /// acts on; NAME is an executable stem (`taskmgr`, `taskmgr.exe`).
+    pub blocked_apps: Vec<String>,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -59,6 +70,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         yes: false,
         show_password_managers: false,
         listen: false,
+        any_app: false,
+        approve_confirmations: false,
+        blocked_apps: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -77,6 +91,15 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
+            "--allow-any" => a.any_app = true,
+            "--approve-confirmations" => a.approve_confirmations = true,
+            "--block-app" => {
+                let name = value()?.trim().to_string();
+                if name.is_empty() {
+                    return Err("--block-app needs an app name".into());
+                }
+                a.blocked_apps.push(name);
+            }
             "--show-password-managers" => a.show_password_managers = true,
             "--listen" => a.listen = true,
             "--help" | "-h" => return Err(USAGE.into()),
@@ -96,8 +119,12 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
-    if a.mode == Mode::Background && a.private.is_none() {
-        return Err("background mode acts on one app: add --private APP, for example --private notepad".into());
+    // `--allow-any` lifts that to any app on screen except the blocked list.
+    if a.mode == Mode::Background && a.private.is_none() && !a.any_app {
+        return Err("background mode acts on one app: add --private APP, or --allow-any with --block-app".into());
+    }
+    if a.any_app && a.private.is_some() {
+        return Err("--allow-any and --private cannot be used together: one acts on any app, the other shares one".into());
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
@@ -131,8 +158,12 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--listen] [--mode dry-run|background|guide] [--private NAME] [--allow-any] [--block-app NAME] [--approve-confirmations] [--seconds N] [--yes] [--show-password-managers]
 Without --text, check the brain connection and exit. The default mode is dry-run.
+Background needs one app (--private NAME) or --allow-any (any app on screen,
+except the apps given with --block-app NAME; repeatable). A headless run
+(--listen without a user interface) answers every brain confirmation with no
+unless --approve-confirmations is given.
 --listen keeps the session open and reads instructions from stdin, one per line
   (/stop, /spoken TEXT, /text TEXT, /quit), printing one JSON event per line.
 --fake uses a simulated desktop. It does not select an offline model.";
@@ -281,6 +312,13 @@ pub fn run_with_output(
     cfg.mode = a.mode;
     cfg.hide_password_managers = !a.show_password_managers;
     cfg.say_stream = a.listen;
+    cfg.any_app = a.any_app;
+    cfg.blocked_apps = a.blocked_apps.clone();
+    cfg.confirm = if a.approve_confirmations {
+        crate::safety::ConfirmPolicy::Approve
+    } else {
+        crate::safety::ConfirmPolicy::Deny
+    };
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {
@@ -1356,6 +1394,16 @@ mod tests {
     }
 
     #[test]
+    fn approve_confirmations_is_a_flag_off_by_default() {
+        // A headless client denies every confirmation unless it is told to
+        // approve; the hub passes the flag, a terminal run does not.
+        assert!(parse_args(&s(&["--approve-confirmations"]))
+            .unwrap()
+            .approve_confirmations);
+        assert!(!parse_args(&s(&[])).unwrap().approve_confirmations);
+    }
+
+    #[test]
     fn a_refused_request_ends_at_once_with_the_brains_words() {
         use crate::protocol::{encode, ev};
         use crate::transport::mem_pair;
@@ -1753,5 +1801,30 @@ mod tests {
                 .as_deref(),
             Some("FixtureApp")
         );
+    }
+
+    #[test]
+    fn allow_any_takes_block_apps_and_refuses_private() {
+        let a = parse_args(&s(&[
+            "--mode",
+            "background",
+            "--allow-any",
+            "--block-app",
+            "taskmgr",
+            "--block-app",
+            "regedit.exe",
+        ]))
+        .unwrap();
+        assert!(a.any_app);
+        assert_eq!(a.private, None);
+        assert_eq!(a.blocked_apps, vec!["taskmgr".to_string(), "regedit.exe".to_string()]);
+        // One app or any app, never both.
+        assert!(
+            parse_args(&s(&["--mode", "background", "--allow-any", "--private", "notepad"]))
+                .unwrap_err()
+                .contains("--allow-any and --private")
+        );
+        assert!(parse_args(&s(&["--allow-any", "--block-app", " "])).is_err());
+        assert!(parse_args(&s(&["--allow-any", "--block-app"])).is_err());
     }
 }

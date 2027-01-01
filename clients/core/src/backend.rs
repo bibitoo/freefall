@@ -61,6 +61,14 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Whether keyboard focus is in a password field right now. Only asked
+    /// when the session has no bound target (`--allow-any`): which field
+    /// receives typed text depends on the focused window, not on one app.
+    /// Fails closed: true when the backend cannot tell (never a secure field
+    /// was never proven).
+    fn focused_is_secure(&mut self) -> bool {
+        true
+    }
 }
 
 /// What a typed text line's read-back told (`observed.verified`, public #3454).
@@ -112,10 +120,37 @@ pub trait Input {
     }
 }
 
+/// What an `open` opened: `observed.open` and, for an app, the name the
+/// brain can check it is in front under (`observed.opened_app`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    /// `observed.open`: "app" or "folder".
+    pub kind: &'static str,
+    /// The app's display name (`observed.opened_app`); None for a folder.
+    pub app: Option<String>,
+}
+
+/// Opens an app (or folder) by name (`open "..."`). Platforms enforce their
+/// own policy: the Windows client refuses blocked apps and only starts
+/// programs it can resolve to an executable or a Start Menu shortcut.
+pub trait Launcher {
+    fn open(&mut self, target: &str) -> Result<Opened, String>;
+}
+
+/// A client with no launcher: every acting `open` is refused.
+pub struct NoLauncher;
+
+impl Launcher for NoLauncher {
+    fn open(&mut self, _target: &str) -> Result<Opened, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    pub launcher: Box<dyn Launcher>,
 }

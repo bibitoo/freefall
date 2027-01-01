@@ -44,6 +44,14 @@ _WINDOWS_SHORTCUTS = """- Press win to open Start, ctrl+l for the browser addres
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
 - In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt". A single \\n is a new line and \\t a tab.
 - Shift+Delete deletes files permanently and asks for confirmation. Never use destructive cmd or PowerShell commands."""
+# With the app client on Windows, Background refuses every key line with
+# ctrl, alt, shift or win in it (windows_background_chord) and the global
+# shortcuts (win, alt+tab) besides, so the base prompt's shortcut lines would
+# all be refused. The app client can open apps by name instead.
+_WINDOWS_OPEN_LINES = """- To open an app or switch to a running one, write open "Name" (open "notepad", open "Calculator", open "mspaint", open "msedge"): the client finds an installed program by its name, brings one already running forward instead of starting it again, and refuses the apps on its block list. Never open an app with win, win+r, the Start menu, search or the taskbar: system-wide shortcuts and the shell are refused here.
+- No key line with ctrl, alt, shift or win in it reaches the app (no system shortcuts, no ctrl+c/ctrl+v, no alt menu bar): act with the app's own buttons and menu items (press #N on the listed element, or click), and keys without modifiers (typing, Tab, Return, the arrow keys, del, backspace).
+- In type "...", write each backslash of a path twice: type "C:\\\\Temp\\\\new.txt". A single \\n is a new line and \\t a tab.
+- Never use destructive cmd or PowerShell commands."""
 _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l for the browser address bar, ctrl+t for a new tab and alt+tab to switch apps.
 - On this computer ctrl is the shortcut key. win (also called cmd) is the Super key: press it alone, never in a shortcut.
 - Use app menus by keyboard, never by clicking the menu bar: press the item's shortcut (ctrl+o, ctrl+s), or press alt to reach the menu bar, then the arrow keys and return.
@@ -317,7 +325,9 @@ def system_prompt(
     """The planner prompt in the coordinate space the model writes.
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
-    on macOS the prompt lists it and stops suggesting Spotlight.
+    on macOS the prompt lists it and stops suggesting Spotlight; on Windows
+    it swaps the shortcut lines for open-by-name and no-modifier keys, which
+    Background there can actually send.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
@@ -342,6 +352,10 @@ def system_prompt(
         if not elements:
             for numbered, by_sight in FINDER_WITHOUT_ELEMENTS:
                 prompt = prompt.replace(numbered, by_sight)
+    if app_client and not guide and platform == "windows":
+        prompt = prompt.replace(_WINDOWS_SHORTCUTS, _WINDOWS_OPEN_LINES).replace(
+            "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":

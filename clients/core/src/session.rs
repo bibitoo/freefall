@@ -44,6 +44,13 @@ pub struct ClientConfig {
     /// `--listen`: declare the `say.stream` capability so the brain streams
     /// `say.partial` (the words of a say line while the model writes them).
     pub say_stream: bool,
+    /// `--allow-any`: Background may act on any app on screen instead of one
+    /// bound target (full-screen capture; input targets are resolved per
+    /// action and refused for `blocked_apps`).
+    pub any_app: bool,
+    /// `--block-app NAME`: apps (`NAME.exe` stems, case-insensitive) that
+    /// `--allow-any` never captures or acts on.
+    pub blocked_apps: Vec<String>,
 }
 
 impl ClientConfig {
@@ -58,6 +65,8 @@ impl ClientConfig {
             owner_token: None,
             hide_password_managers: true,
             say_stream: false,
+            any_app: false,
+            blocked_apps: Vec::new(),
         }
     }
 }
@@ -860,7 +869,12 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
-        safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        safety::check_mode(
+            self.cfg.mode,
+            c.mode,
+            self.cfg.drive_consent,
+            target.is_some() || self.cfg.any_app,
+        )?;
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -970,13 +984,15 @@ impl<T: Transport> Client<T> {
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
     /// to read it for counts as a password field. Without a target nothing
     /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// client refuses Drive, so it counts as one too. `--allow-any` has no
+    /// bound app to read: the backend's focused-window check answers, and
+    /// its default (or any error) is still a password field.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
-            return true;
+            return !self.cfg.any_app || self.b.ax.focused_is_secure();
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -1049,9 +1065,12 @@ impl<T: Transport> Client<T> {
     /// `CalculatorApp` it is shared as). Dry-run plans it. The shared app is
     /// open while its bound process runs (the Windows client opens it at the
     /// start when it was not), so that answers `already-open` instead
-    /// of a refusal the planner kept working around. Anything else: the
-    /// clients have no launcher, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// of a refusal the planner kept working around. With `--allow-any` the
+    /// platform launcher opens the named app (the Windows client resolves
+    /// executables and Start Menu shortcuts and refuses blocked apps); a
+    /// client without a bound app and without `--allow-any` says so instead
+    /// of acknowledging it.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         if let CaptureScope::Private {
             name: target, binding, ..
         } = &self.cfg.scope
@@ -1081,7 +1100,15 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        if !self.cfg.any_app {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        }
+        let opened = self.b.launcher.open(name)?;
+        let mut observed = json!({ "via": "launch", "open": opened.kind });
+        if let Some(app) = opened.app {
+            observed["opened_app"] = json!(app);
+        }
+        Ok(observed)
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

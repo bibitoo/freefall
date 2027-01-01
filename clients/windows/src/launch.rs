@@ -193,7 +193,7 @@ pub fn find_or_open<T: PartialEq>(
 pub fn start(
     launch: &Launch,
     windows_dir: &Path,
-    spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<()>,
+    spawn: impl FnOnce(&mut std::process::Command) -> std::io::Result<u32>,
 ) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(&launch.program);
@@ -208,7 +208,7 @@ pub fn start(
             cmd.env_remove(&key);
         }
     }
-    spawn(&mut cmd).map_err(|e| format!("{}: {e}", launch.program.display()))
+    spawn(&mut cmd).map(|_| ()).map_err(|e| format!("{}: {e}", launch.program.display()))
 }
 
 #[cfg(test)]

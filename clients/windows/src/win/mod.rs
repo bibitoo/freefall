@@ -5,6 +5,7 @@ pub mod ax;
 pub mod capture;
 pub mod input;
 pub mod jpeg;
+pub mod open_app;
 pub mod monitor;
 pub mod probe;
 
@@ -101,7 +102,7 @@ pub fn find_folder_target() -> Option<TargetBinding> {
 /// app Background opened (Notepad) held the pipe a script reads this client's
 /// output from, and the script waited until the user closed Notepad (real-set
 /// run, e2e host backend). They are made non-inheritable for the spawn only.
-pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
+pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::{
         GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation,
@@ -125,7 +126,7 @@ pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
             cleared.push(h);
         }
     }
-    let spawned = cmd.spawn().map(drop);
+    let spawned = cmd.spawn().map(|child| child.id());
     for h in cleared {
         // SAFETY: as above.
         let _ = unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) };
@@ -136,10 +137,24 @@ pub fn spawn_alone(cmd: &mut std::process::Command) -> std::io::Result<()> {
 /// Capture, UI Automation, input and the process probe. `target` is the
 /// bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    backends_with(target, background, false, Vec::new())
+}
+
+/// [`backends`] with the `--allow-any` policy: `any_app` lets Background act
+/// on any window, and `blocked` (executable names) is never captured or
+/// acted on.
+pub fn backends_with(
+    target: Option<TargetBinding>,
+    background: bool,
+    any_app: bool,
+    blocked: Vec<String>,
+) -> Result<Backends, String> {
+    let windows_dir = crate::launch::windows_dir(std::env::var_os("SystemRoot"));
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture: Box::new(capture::WinCapture::new_with_blocked(target, blocked.clone())?),
         ax: Box::new(ax::WinAx::new(background)?),
-        input: Box::new(input::WinInput::default()),
+        input: Box::new(input::WinInput::with_policy(any_app, blocked.clone())),
         probe: Box::new(probe::WinProbe),
+        launcher: Box::new(open_app::WinLauncher::new(blocked, windows_dir)),
     })
 }

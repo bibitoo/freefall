@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, Opened};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -216,6 +216,27 @@ impl FakeInput {
     }
 }
 
+/// Records what `open` asked to open. `result` scripts an answer (an error
+/// or a specific kind); by default every open is an app named as asked.
+#[derive(Default)]
+pub struct FakeLauncher {
+    pub opened: Rc<RefCell<Vec<String>>>,
+    pub result: Rc<RefCell<Option<Result<Opened, String>>>>,
+}
+
+impl Launcher for FakeLauncher {
+    fn open(&mut self, target: &str) -> Result<Opened, String> {
+        self.opened.borrow_mut().push(target.to_string());
+        if let Some(result) = self.result.borrow().clone() {
+            return result;
+        }
+        Ok(Opened {
+            kind: "app",
+            app: Some(target.to_string()),
+        })
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct FakeProbe {
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
@@ -246,6 +267,10 @@ pub struct FakeHandles {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub shows_input: Rc<RefCell<bool>>,
+    /// Every `open` target the session asked the launcher for.
+    pub opens: Rc<RefCell<Vec<String>>>,
+    /// Scripted `open` outcome, when set.
+    pub open_result: Rc<RefCell<Option<Result<Opened, String>>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -264,6 +289,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     }
     let ax = FakeAccessibility::default();
     let input = FakeInput::default();
+    let launcher = FakeLauncher::default();
     capture.posted = Some(input.posted.clone());
     let handles = FakeHandles {
         windows: capture.windows.clone(),
@@ -283,6 +309,8 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
         shows_input: capture.shows_input.clone(),
+        opens: launcher.opened.clone(),
+        open_result: launcher.result.clone(),
     };
     (
         Backends {
@@ -290,6 +318,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            launcher: Box::new(launcher),
         },
         handles,
     )

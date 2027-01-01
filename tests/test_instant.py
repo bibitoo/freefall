@@ -80,6 +80,14 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("open Music", "open", dict(text="Music")),  # the app (real-404)
         ("open System Settings", "open", dict(text="System Settings")),
         ("open ~/Projects", "open", dict(text="~/Projects")),
+        # Chinese "打开 <name>": an open by name, like the English verb.
+        ("打开记事本", "open", dict(text="记事本")),
+        ("打开记事本。", "open", dict(text="记事本")),
+        ("请打开记事本", "open", dict(text="记事本")),
+        ("帮我打开计算器吧", "open", dict(text="计算器")),
+        ("麻烦打开一下 Visual Studio Code", "open", dict(text="Visual Studio Code")),
+        ("启动任务管理器", "open", dict(text="任务管理器")),
+        ("运行 微信", "open", dict(text="微信")),
     ],
 )
 def test_grammar_matches(text, kind, extra):
@@ -107,6 +115,13 @@ def test_grammar_matches(text, kind, extra):
         "   ",
         "type",
         "open",
+        # Chinese multi-step or qualified requests are tasks for the model.
+        "打开记事本并输入你好",
+        "打开记事本的设置",
+        "把记事本打开",
+        "打开",
+        "打开一下",
+        "打开 Chrome 然后打开设置",
     ],
 )
 def test_everything_else_goes_to_the_model(text):

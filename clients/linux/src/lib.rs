@@ -58,7 +58,7 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
-use freefall_client_core::backend::Backends;
+use freefall_client_core::backend::{Backends, NoLauncher};
 use freefall_client_core::consent::Gate;
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
@@ -388,6 +388,7 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        launcher: Box::new(NoLauncher),
                     },
                     target,
                     monitor,
@@ -435,6 +436,7 @@ mod linux {
                         ax: ax_backend(atspi),
                         input,
                         probe: Box::new(ProcProbe),
+                        launcher: Box::new(NoLauncher),
                     },
                     target,
                     monitor,

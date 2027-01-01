@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{AxAction, Input, Opened};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -1001,6 +1001,39 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
         r[0]["error"],
         json!("target_not_shown: the shared app has no window on screen")
     );
+}
+
+#[test]
+fn any_app_open_goes_through_the_launcher_and_reports_what_opened() {
+    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
+    // Dry-run plans it and never calls the launcher.
+    let (mut c, mut brain, h) = session_with(Mode::DryRun, false, |cfg| cfg.any_app = true);
+    let r = command(&mut brain, &mut c, open("Notepad", "dry-run"));
+    assert_eq!(r[0]["observed"], json!({"via": "dry-run", "planned": ["open"]}));
+    assert!(h.opens.borrow().is_empty());
+
+    // `--allow-any`: the platform launcher opens the named app.
+    let (mut c, mut brain, h) = session_with(Mode::Background, false, |cfg| cfg.any_app = true);
+    let r = command(&mut brain, &mut c, open("Visual Studio Code", "background"));
+    assert_eq!(r[0]["ok"], json!(true), "{r:?}");
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "launch", "open": "app", "opened_app": "Visual Studio Code"})
+    );
+    assert_eq!(*h.opens.borrow(), vec!["Visual Studio Code".to_string()]);
+    assert!(h.posted.borrow().is_empty(), "open posts no input events");
+
+    // A refusal from the launcher (a blocked app) reaches the brain as is.
+    *h.open_result.borrow_mut() = Some(Err("blocked_app: taskmgr.exe".into()));
+    let r = command(&mut brain, &mut c, open("任务管理器", "background"));
+    assert_eq!(r[0]["ok"], json!(false));
+    assert_eq!(r[0]["error"], json!("blocked_app: taskmgr.exe"));
+    assert_eq!(
+        h.opens.borrow().last().map(String::as_str),
+        Some("任务管理器"),
+        "the launcher decides, with the policy it was given"
+    );
+    assert!(h.posted.borrow().is_empty());
 }
 
 #[test]

@@ -6,7 +6,8 @@ WebSocket like the macOS app does.
 
 ```
 freefall-windows [--brain ws://127.0.0.1:8765/v1/session] [--text "..."]
-                 [--mode dry-run|background|guide] [--private APP] [--seconds N]
+                 [--mode dry-run|background|guide] [--private APP]
+                 [--allow-any] [--block-app NAME] [--seconds N] [--listen]
 freefall-windows --fake ...      # fake backends, any OS: nothing captured or touched
 ```
 
@@ -14,7 +15,17 @@ Dry-run is the default. Full screen is the default capture scope; `--private
 APP` (the executable name, e.g. `notepad`) binds the session to the topmost
 running instance of that app (pid plus process creation time). Background
 mode needs `--private APP`: it only acts on the bound app, and a full-screen
-session binds none. The client prints what it shares before the first
+session binds none. `--allow-any` is the other Background form: it binds no
+app and opens none, captures the whole screen, and resolves each action's
+window by point (mouse, wheel) or from the last clicked / foreground window
+(keys). Apps named with `--block-app NAME` (executable stem, repeatable) are
+blacked out of every frame and refused before any message is posted to them
+(`blocked_app: NAME.exe`); `--private` naming a blocked app is refused.
+Every frame, in both scopes, blacks out the on-screen windows of blocked
+apps. Nothing is read through UI Automation in `--allow-any` (no element
+tables; the brain works from the screen). Typing into the focused field asks
+the system's focused element whether it is a password field and fails
+closed. The client prints what it shares before the first
 frame, and Windows draws its yellow capture border around it while the run
 lasts. `--private WindowsTerminal` is refused: its tabs can hold other
 programs, so the agent could see or type into the wrong one. Start a shell in
@@ -37,6 +48,29 @@ and Guide never start anything, and any other app still has to be running.
 A later `open` line that names the shared app (by its executable or its
 everyday name, `open "Calculator"` for `CalculatorApp`) answers
 `already-open` while that process runs, instead of a refusal.
+`--allow-any` also answers `open "NAME"` for an installed app: when the app
+already has a window, that window is brought forward and the same success
+observation is returned instead of starting a second instance; when it is not
+running, it starts and returns
+`{"via": "launch", "open": "app", "opened_app": NAME}`
+(or `open_not_found`): the name is matched without regard to case, with an
+optional `.exe` or `.lnk`, against the built-in apps and their everyday names
+(`notepad`, `Calculator`, `Settings`, `mspaint`, `msedge`, `code`, `explorer`
+...), App Paths registry entries, `%SystemRoot%\System32`, the Windows folder,
+`%LOCALAPPDATA%\Microsoft\WindowsApps` execution aliases, absolute PATH
+folders and Start Menu shortcuts (by shortcut name, then by the target the
+shortcut points at, so `open "Visual Studio Code"` finds `Code.exe`). Blocked
+names are refused before anything is resolved (`blocked_app: NAME.exe`),
+everyday aliases included (`open "任务管理器"` is `taskmgr`), and refused again
+when a shortcut or alias resolves to a blocked executable. The program starts
+detached from the Windows folder (or the shortcut's working folder) without
+the model keys in its environment; URLs and documents are not opened this way.
+Packaged apps whose System32 stub cannot be started detached (`notepad`,
+`calc`) are activated through the running shell instead (`ShellExecuteExW` on
+the `shell:AppsFolder` item, then an explorer spawn with job breakaway as
+fallback): the shell performs the activation outside this process, which is
+required when the client runs inside a sandbox job object — an in-job explorer
+cannot complete the activation and the request silently does nothing.
 Esc twice stops everything.
 
 Command results and replies go to stdout. The exit status is 0 when the task

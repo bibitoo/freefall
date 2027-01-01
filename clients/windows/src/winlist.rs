@@ -217,6 +217,39 @@ pub fn password_manager_rects(
     password_manager_rects_for(raws, None, exe, title)
 }
 
+/// Whether `exe` (an executable path or an app name) is one of the blocked
+/// apps (`--block-app`). Case-insensitive; a trailing `.exe` is ignored on
+/// both sides (`C:\Windows\System32\Taskmgr.exe` is `taskmgr`).
+pub fn matches_blocked(exe: &str, blocked: &[String]) -> bool {
+    let name = |s: &str| {
+        let file = s.trim().rsplit(['\\', '/']).next().unwrap_or_default();
+        let stem = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"))
+            .unwrap_or(file);
+        stem.trim().to_ascii_lowercase()
+    };
+    let app = name(exe);
+    !app.is_empty() && blocked.iter().any(|b| name(b) == app)
+}
+
+/// On-screen windows of blocked apps, `[x, y, w, h]` in global points. A
+/// Store app's frame answers with the app's own process (`owner`), so the
+/// frame host is never matched by its own name. Empty for an empty list.
+pub fn blocked_rects(raws: &[RawWindow], blocked: &[String], exe: &dyn Fn(u32) -> Option<String>) -> Vec<[f64; 4]> {
+    if blocked.is_empty() {
+        return Vec::new();
+    }
+    raws.iter()
+        .filter(|w| w.on_screen())
+        .filter(|w| {
+            let (pid, _) = owner(w);
+            exe(pid).is_some_and(|p| matches_blocked(&p, blocked))
+        })
+        .map(RawWindow::rect)
+        .collect()
+}
+
 /// The target's windows to capture in Private mode, bottom first (paint
 /// order), so where two of its windows overlap the upper one wins.
 pub fn paint_order(windows: &[(isize, WindowInfo)], binding: TargetBinding) -> Vec<(isize, [f64; 4])> {
@@ -630,6 +663,50 @@ mod tests {
             password_manager_rects(&raws, &exe, &title),
             vec![[0.0, 0.0, 400.0, 300.0], [0.0, 400.0, 300.0, 200.0]]
         );
+    }
+
+    #[test]
+    fn blocked_apps_match_by_exe_stem_only() {
+        let blocked = vec!["taskmgr".to_string(), r"C:\Windows\System32\RegEdit.EXE".to_string()];
+        assert!(matches_blocked("taskmgr", &blocked));
+        assert!(matches_blocked(r"C:\Windows\System32\Taskmgr.exe", &blocked));
+        assert!(matches_blocked(r"C:\Windows\regedit.exe", &blocked));
+        assert!(!matches_blocked(r"C:\Windows\notepad.exe", &blocked));
+        assert!(!matches_blocked(r"C:\x\mytaskmgr.exe", &blocked));
+        assert!(!matches_blocked("", &blocked));
+        assert!(!matches_blocked("taskmgr", &[]));
+    }
+
+    #[test]
+    fn blocked_windows_are_the_on_screen_windows_of_blocked_apps() {
+        let raws = vec![
+            raw(1, 10, [0, 0, 400, 300]),
+            raw(2, 11, [500, 0, 900, 300]),
+            RawWindow {
+                iconic: true,
+                ..raw(3, 10, [0, 0, 50, 50])
+            },
+            RawWindow {
+                visible: false,
+                ..raw(4, 11, [0, 0, 80, 80])
+            },
+        ];
+        let blocked = vec!["taskmgr".to_string(), "regedit.exe".to_string()];
+        let exe = |pid: u32| {
+            Some(
+                match pid {
+                    10 => r"C:\Windows\System32\Taskmgr.exe",
+                    11 => r"C:\Windows\System32\regedit.exe",
+                    _ => r"C:\Windows\notepad.exe",
+                }
+                .to_string(),
+            )
+        };
+        assert_eq!(
+            blocked_rects(&raws, &blocked, &exe),
+            vec![[0.0, 0.0, 400.0, 300.0], [500.0, 0.0, 400.0, 300.0]]
+        );
+        assert!(blocked_rects(&raws, &[], &exe).is_empty());
     }
 
     #[test]

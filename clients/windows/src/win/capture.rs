@@ -337,10 +337,17 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// `--block-app`: apps whose on-screen windows are blacked out of every
+    /// frame (full screen and Private mode alike).
+    blocked: Vec<String>,
 }
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        Self::new_with_blocked(target, Vec::new())
+    }
+
+    pub fn new_with_blocked(target: Option<TargetBinding>, blocked: Vec<String>) -> Result<WinCapture, String> {
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
@@ -363,6 +370,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            blocked,
         })
     }
 
@@ -492,7 +500,8 @@ impl Capture for WinCapture {
             // Full screen: the monitor, cropped to the plan's region.
             let (img, rect) = self.monitor_stream(display)?;
             let mut img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
-            let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
+            let mut hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
+            hide.extend(probe::blocked_windows(&self.blocked));
             black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
             return self.encode(img, None);
         };
@@ -569,7 +578,8 @@ impl Capture for WinCapture {
         // A refused window is painted black in its place in the paint order,
         // so the windows under it never show where it really sits.
         let mut img = frame::composite_windows(plan.region, &wanted, &read);
-        let hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
+        let mut hide = plan.hidden_after_grab(|| probe::password_manager_windows_for(plan.target_pid));
+        hide.extend(probe::blocked_windows(&self.blocked));
         black_out(&mut img.data, img.width, img.height, 4, plan.region, &hide);
         self.encode(img, Some(target))
     }

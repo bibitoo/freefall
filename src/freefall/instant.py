@@ -229,6 +229,33 @@ def _open_name(rest: str) -> str | None:
     return name
 
 
+_ZH_POLITE = re.compile(r"^(?:请(?:你|帮我)?|帮我|麻烦(?:你|帮我)?|给我|能不能|可以|能否)\s*")
+_ZH_OPEN = re.compile(r"^(?:打开|开启|启动|运行|开)(?:一下|下)?\s*(.+)$", re.S)
+_ZH_TAIL = re.compile(r"(?:[。.!！?？~～\s]|吧|呗|好吗|行吗|可以吗|谢谢|谢谢你|啦)+$")
+# Words that make a Chinese "打开..." a task for the model: joining another
+# step, or naming something inside the app ("打开记事本的设置").
+_ZH_TASKY = re.compile(r"并且?|然后|之后|以后|接着|顺便|再|把|输入|点击|告诉|查找|搜索|关闭|关掉|删除|修改|查询|看看|保存|发送|登录|打开|一下")
+
+
+def _zh_open(request: str) -> Intent | None:
+    """`打开 <name>` and its close variants (开启/启动/运行/开, optional
+    请/帮我/麻烦, 一下, trailing 吧 or 。): an instant open, like
+    `open <name>`. Multi-step or qualified requests stay with the model."""
+    s = _ZH_POLITE.sub("", request.strip(), count=1)
+    m = _ZH_OPEN.match(s)
+    if not m:
+        return None
+    rest = _ZH_TAIL.sub("", m.group(1).strip()).strip()
+    if not rest or _ZH_TASKY.search(rest):
+        return None
+    if "的" in rest and len(rest) > 5:
+        return None
+    name = _open_name(rest)
+    if name is None or len(name) > 24:
+        return None
+    return Intent("open", text=name)
+
+
 def _home_folder(home: Path, name: str) -> str | None:
     """The folder in `home` that `name` says, in its own spelling, or None.
 
@@ -276,6 +303,8 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if (zh := _zh_open(request)) is not None:
+        return zh
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)

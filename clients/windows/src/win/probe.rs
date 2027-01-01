@@ -223,6 +223,17 @@ pub fn password_manager_windows_for(target_pid: Option<u32>) -> Vec<[f64; 4]> {
     winlist::password_manager_rects_for(&raw_windows(), target_pid, &exe, &title)
 }
 
+/// On-screen windows of blocked apps (`--allow-any`), `[x, y, w, h]` in
+/// global points: frames black them out and input never posts to them.
+pub fn blocked_windows(blocked: &[String]) -> Vec<[f64; 4]> {
+    if blocked.is_empty() {
+        return Vec::new();
+    }
+    let seen = std::cell::RefCell::new(std::collections::HashMap::new());
+    let exe = |pid: u32| seen.borrow_mut().entry(pid).or_insert_with(|| image_path(pid)).clone();
+    winlist::blocked_rects(&raw_windows(), blocked, &exe)
+}
+
 /// The real process probe for the frame guard.
 pub struct WinProbe;
 

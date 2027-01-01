@@ -21,6 +21,7 @@
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod apps;
 pub mod background;
 pub mod brain;
 pub mod frame;
@@ -135,21 +136,40 @@ fn real(a: &Args, owner_token: Option<String>, mut output: impl FnMut(String)) -
     // Background and Drive open the app they are asked to share when it is
     // not running yet (launch.rs); Dry run and Guide only look for it.
     let windows_dir = launch::windows_dir(std::env::var_os("SystemRoot"));
-    let target = match a.private.as_deref() {
-        Some(name) => Some(launch::find_or_open(
-            name,
-            a.mode,
-            &windows_dir,
-            &mut |n: &str| win::find_target(n),
-            &mut win::find_folder_target,
-            &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
-            launch::OPEN_WAIT,
-            launch::OPEN_POLL,
-            &mut output,
-        )?),
-        None => None,
+    let blocked = a.blocked_apps.clone();
+    if let Some(name) = a.private.as_deref()
+        && crate::winlist::matches_blocked(name, &blocked)
+    {
+        return Err(format!(
+            "--private {name} is on the blocked list: blocked apps are never opened or shared"
+        ));
+    }
+    // `--allow-any` binds no app and opens none: what it may act on is
+    // resolved per action against the blocked list.
+    let target = if a.any_app {
+        None
+    } else {
+        match a.private.as_deref() {
+            Some(name) => Some(launch::find_or_open(
+                name,
+                a.mode,
+                &windows_dir,
+                &mut |n: &str| win::find_target(n),
+                &mut win::find_folder_target,
+                &mut |l: &launch::Launch| win::open_app::start_launch(l, &windows_dir),
+                launch::OPEN_WAIT,
+                launch::OPEN_POLL,
+                &mut output,
+            )?),
+            None => None,
+        }
     };
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends_with(
+        target,
+        a.mode == freefall_client_core::protocol::Mode::Background,
+        a.any_app,
+        blocked,
+    )?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).

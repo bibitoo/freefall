@@ -27,10 +27,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow,
-    IsWindowVisible, PostMessageW, RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    EnumChildWindows, GA_ROOT, GUITHREADINFO, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow, IsWindowVisible, PostMessageW,
+    RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 use windows::core::{BOOL, Interface};
 
@@ -62,6 +63,21 @@ pub struct WinInput {
     start_key_at: Option<Instant>,
     /// The read-back of the text the last post typed (`Input::take_typed_check`).
     typed_check: Option<TypedCheck>,
+    /// `--allow-any`: Background may act on any window, not only a bound app.
+    any_app: bool,
+    /// `--block-app`: executable names Background never posts to.
+    blocked: Vec<String>,
+}
+
+impl WinInput {
+    /// `--allow-any` policy for Background posts (`--block-app` names).
+    pub fn with_policy(any_app: bool, blocked: Vec<String>) -> WinInput {
+        WinInput {
+            any_app,
+            blocked,
+            ..Default::default()
+        }
+    }
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -637,6 +653,114 @@ impl WinInput {
         self.typed_check = typed_check;
         Ok("pid-events")
     }
+
+    /// `--allow-any`: the binding of the app that owns window `h`, or why it
+    /// may not be acted on (a blocked app, or a process that cannot be
+    /// read: fail closed).
+    fn allowed_any_window(&self, h: HWND) -> Result<TargetBinding, String> {
+        if h.0.is_null() {
+            return Err("off_target_window".into());
+        }
+        let (mut pid, _) = probe::owner_of(h);
+        if probe::image_path(pid).is_some_and(|p| winlist::is_frame_host_image(&p)) {
+            // A frame-host child (its title bar): judge by the app it frames.
+            // SAFETY: plain query; GA_ROOT walks up to the top-level window.
+            pid = probe::owner_of(unsafe { GetAncestor(h, GA_ROOT) }).0;
+        }
+        let start_time = probe::start_time(pid).ok_or("off_target_window")?;
+        let exe = probe::image_path(pid).ok_or("off_target_window")?;
+        if winlist::matches_blocked(&exe, &self.blocked) {
+            let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe.as_str());
+            return Err(format!("blocked_app: {name}"));
+        }
+        Ok(TargetBinding { pid, start_time })
+    }
+
+    /// Keys in `--allow-any` go to the window last clicked (while it is the
+    /// same instance), else to the foreground window; never a blocked app.
+    fn any_key_window(&self) -> Result<HWND, String> {
+        if let Some((binding, h)) = self.last_clicked {
+            let hwnd = probe::hwnd(h);
+            // SAFETY: plain query; a stale handle is not a window.
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                && probe::pid_of(hwnd) == binding.pid
+                && probe::start_time(binding.pid) == Some(binding.start_time)
+                && self.allowed_any_window(hwnd).is_ok()
+            {
+                return Ok(hwnd);
+            }
+        }
+        // SAFETY: plain read.
+        let front = unsafe { GetForegroundWindow() };
+        self.allowed_any_window(front)?;
+        Ok(front)
+    }
+
+    /// `--allow-any` Background: each message's window is resolved by point
+    /// (mouse, wheel) or from the last clicked / foreground window (keys),
+    /// and a blocked app is refused before anything is posted to it.
+    fn background_any(&mut self, events: &[PlannedEvent]) -> Result<&'static str, String> {
+        let msgs = background::messages(events)?;
+        let click_batch = background::is_click_batch(events);
+        let mut clicked_now: Option<(TargetBinding, isize)> = None;
+        for m in msgs {
+            match m {
+                Msg::Mouse { msg, x, y, wparam } => {
+                    let screen = POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    };
+                    // SAFETY: plain query; the result is checked before use.
+                    let h = unsafe { WindowFromPoint(screen) };
+                    let binding = self.allowed_any_window(h)?;
+                    if matches!(
+                        msg,
+                        background::WM_LBUTTONDOWN | background::WM_RBUTTONDOWN | background::WM_MBUTTONDOWN
+                    ) && click_batch
+                    {
+                        clicked_now = Some((binding, h.0 as isize));
+                    }
+                    let mut client = screen;
+                    // SAFETY: valid window and out pointer.
+                    unsafe {
+                        let _ = ScreenToClient(h, &mut client);
+                    }
+                    post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                }
+                Msg::Wheel { msg, x, y, delta } => {
+                    let screen = POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    };
+                    // SAFETY: as above.
+                    let h = unsafe { WindowFromPoint(screen) };
+                    self.allowed_any_window(h)?;
+                    post(
+                        h,
+                        msg,
+                        ((delta as u16) as usize) << 16,
+                        background::point_lparam(screen.x, screen.y),
+                    )?;
+                }
+                Msg::Key { msg, vk } => {
+                    let h = self.any_key_window()?;
+                    // SAFETY: a pure mapping call.
+                    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+                    let extended = keys::EXTENDED_VKS.contains(&vk);
+                    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                }
+                Msg::Char { unit } => {
+                    let h = self.any_key_window()?;
+                    post(h, background::WM_CHAR, unit as usize, 1)?;
+                }
+                Msg::Sleep { ms } => std::thread::sleep(Duration::from_millis(ms)),
+            }
+        }
+        if let Some((binding, h)) = clicked_now {
+            self.last_clicked = Some((binding, h));
+        }
+        Ok("pid-events")
+    }
 }
 
 fn input(r: &Record) -> Option<INPUT> {
@@ -798,7 +922,13 @@ impl Input for WinInput {
         match mode {
             Mode::Background => {
                 self.start_key_at = None;
-                self.background(events, target.ok_or("no_target_app")?)
+                if let Some(target) = target {
+                    self.background(events, target)
+                } else if self.any_app {
+                    self.background_any(events)
+                } else {
+                    Err("no_target_app".into())
+                }
             }
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),

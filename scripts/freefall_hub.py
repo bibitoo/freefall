@@ -26,7 +26,19 @@
 
 用法（Windows）：
     python freefall_hub.py --client "C:\\Program Files\\Freefall\\bin\\freefall-windows.exe" \\
-        --private notepad --mode background --token 你的口令
+        --mode background --token 你的口令
+
+默认行为（v3）：`--mode background` 且不传 `--private` 时，客户端以 `--allow-any`
+启动——连接后**不会自动打开任何程序**，可以操作屏幕上的任何程序，但内置的
+Windows 系统应用禁止列表（设置/控制面板/任务管理器/注册表/终端/管理控制台/
+Windows 安全中心/凭据，以及默认含资源管理器/开始菜单/任务栏这类桌面外壳）
+既不会被截图看到，也不会被操作。用 `--block-app NAME` 追加禁止项，
+`--allow-app NAME` 移除默认项，`--allow-shell` 放开桌面外壳一组。
+该模式下脑发来的 `open "程序名"` 会按名字解析并启动已安装的程序（内置常用应用
+别名、App Paths、System32/Windows、WindowsApps 执行别名、PATH、开始菜单快捷方式），
+命中禁止列表的名字（含中文别名，如「任务管理器」）一律拒绝（blocked_app），
+找不到返回 open_not_found；启动的程序同样不受禁止列表通过快捷方式绕过。
+旧用法 `--private notepad` 仍兼容（固定只操作该应用；该应用没开时客户端会把它打开）。
 
 App 设置：直达后端 = http://<Windows-IP>:8000，口令 = --token。
 （还需在 App 设置里开「只响应主人」与声纹：直达模式沿用同一套主人判定。）
@@ -60,13 +72,65 @@ CLIENT_EXE = os.environ.get("FREEFALL_CLIENT_EXE", "freefall-windows.exe")
 BRAIN_URL = os.environ.get("FREEFALL_BRAIN_URL", "ws://127.0.0.1:8765/v1/session")
 BRAIN_PORT = 8765
 CLIENT_MODE = "background"      # dry-run | guide | background（drive 客户端直接拒绝）
-PRIVATE_APP = "notepad"         # background 必须绑定一个 app；guide/dry-run 可不填
+PRIVATE_APP = ""                # 空串 = --allow-any：可操作任何程序（除禁止列表）
 SECONDS = 150.0                 # 单任务的 --seconds 预算
 STRIP_SPEAKER = False
 CLIENT_EXTRA: list[str] = []    # 额外传给客户端的参数（本地联调用 --client-extra "--fake"）
+AUTO_CONFIRM = False            # True: 客户端 --approve-confirmations，确认请求自动答 yes
+
+# 禁止列表：这些程序（.exe 名，忽略大小写）不会被截图看到、不会被操作，
+# 也不会被自动启动。默认包含 Windows 系统应用；--allow-shell 放开外壳一组，
+# --allow-app 移除某一项，--block-app 追加。
+DEFAULT_BLOCK_APPS = (
+    # 系统设置 / 管理控制台
+    "SystemSettings",          # 设置
+    "control",                 # 控制面板
+    "taskmgr",                 # 任务管理器
+    "regedit",                 # 注册表编辑器
+    "mmc",                     # 管理控制台（services.msc / diskmgmt.msc / eventvwr.msc 等）
+    "eventvwr", "diskmgmt", "gpedit", "secpol", "lusrmgr", "perfmon", "resmon", "msinfo32", "services",
+    # 安全 / 凭据
+    "credentialuibroker",      # Windows 凭据提示
+    "securityhealthhost", "securityhealthsystray", "smartscreen",  # Windows 安全中心
+    # 终端与脚本宿主
+    "cmd", "powershell", "pwsh", "windowsterminal", "conhost",
+    "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+)
+# 桌面外壳（资源管理器/任务栏/桌面、开始菜单、搜索、通知中心、锁屏）：默认也禁；
+# 需要点任务栏/开始菜单打开新程序时用 --allow-shell 放开这一组。
+SHELL_APPS = (
+    "explorer", "StartMenuExperienceHost", "SearchHost", "SearchApp",
+    "ShellExperienceHost", "LockApp",
+)
+BLOCK_APPS: list[str] = []      # main 里按默认 + 参数覆盖后填入
+
+
+def _norm_app(name: str) -> str:
+    """exe 名归一化：去路径、去 .exe、小写。"""
+    base = str(name).strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def compose_block_apps(extra=(), allow=(), allow_shell: bool = False) -> list[str]:
+    """默认系统应用禁止列表（含桌面外壳，除非 allow_shell）− allow + extra，去重保序。"""
+    allowed = {_norm_app(x) for x in allow}
+    if allow_shell:
+        allowed |= {_norm_app(x) for x in SHELL_APPS}
+    base = list(DEFAULT_BLOCK_APPS) + ([] if allow_shell else list(SHELL_APPS))
+    out, seen = [], set()
+    for name in base + list(extra):
+        key = _norm_app(name)
+        if key and key not in seen and key not in allowed:
+            seen.add(key)
+            out.append(key)
+    return out
 
 _SPEAKER = re.compile(r"^\s*[^：:]{1,16}[：:]\s*")
 _KEEP_EVENTS = 500              # 事件环缓存：太多时截断（长轮询只关心增量）
+MAX_RESTARTS = 5                # 连续启动失败上限：到顶就熔断，防止无限拉起客户端/目标应用
+RESPAWN_BASE = 1.0              # 退避起点（秒）
+RESPAWN_CAP = 30.0              # 退避上限（秒）
+READY_WAIT = 25.0               # 客户端找/开目标应用最多等 OPEN_WAIT=20s，留余量
 
 
 def log(msg: str) -> None:
@@ -100,8 +164,21 @@ class Bridge:
     def command(self) -> list[str]:
         cmd = [CLIENT_EXE, "--brain", BRAIN_URL, "--listen",
                "--mode", CLIENT_MODE, "--yes", "--seconds", str(int(SECONDS))]
-        if PRIVATE_APP:
+        if CLIENT_MODE == "background":
+            if PRIVATE_APP:
+                # 兼容旧用法：固定只操作一个应用（不传 --allow-any）。
+                cmd += ["--private", PRIVATE_APP]
+            else:
+                # 默认：可操作任何程序，但禁止列表里的应用既不看也不碰。
+                cmd.append("--allow-any")
+                for name in BLOCK_APPS:
+                    cmd += ["--block-app", name]
+        elif PRIVATE_APP:
             cmd += ["--private", PRIVATE_APP]
+        if AUTO_CONFIRM:
+            # 无头运行没有 UI 应答确认：brain 的 confirm.request 会被默认拒绝
+            # （坐标点击等"必须确认"的动作全部停摆）。打开后自动答 yes。
+            cmd.append("--approve-confirmations")
         cmd += CLIENT_EXTRA
         return cmd
 
@@ -201,6 +278,7 @@ class Bridge:
         self._stopping = True
         with self.lock:
             self.ready = False
+            self.cond.notify_all()
 
     # ---- 事件
     def _on_event(self, ev: dict) -> None:
@@ -329,6 +407,8 @@ class Bridge:
                 "consecutive_fail": self._fail,
                 "last_output": self.stdout_tail[-4:],
                 "seq": self.seq,
+                "scope": f"private:{PRIVATE_APP}" if PRIVATE_APP else "any",
+                "blocked": list(BLOCK_APPS),
             }
 
 
@@ -674,7 +754,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main(argv=None) -> int:
     global HUB_TOKEN, CLIENT_EXE, BRAIN_URL, BRAIN_PORT
-    global CLIENT_MODE, PRIVATE_APP, SECONDS, STRIP_SPEAKER, CLIENT_EXTRA
+    global CLIENT_MODE, PRIVATE_APP, SECONDS, STRIP_SPEAKER, CLIENT_EXTRA, BLOCK_APPS, AUTO_CONFIRM
     ap = argparse.ArgumentParser(description="freefall → 直达网关（常驻 --listen 会话）")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
@@ -684,21 +764,39 @@ def main(argv=None) -> int:
     ap.add_argument("--brain-port", type=int, default=BRAIN_PORT, help="控制端口（observe 取画面）用的端口")
     ap.add_argument("--mode", default=CLIENT_MODE, choices=["dry-run", "guide", "background"])
     ap.add_argument("--private", default=PRIVATE_APP,
-                    help="background/guide 绑定的 App 可执行名；空串表示不绑")
+                    help="固定只操作这一个应用（旧用法）；留空=可操作任何程序（除禁止列表）")
+    ap.add_argument("--block-app", action="append", default=[], metavar="NAME",
+                    help="追加到禁止列表的 exe 名（可重复）")
+    ap.add_argument("--allow-app", action="append", default=[], metavar="NAME",
+                    help="从默认禁止列表里移除某个应用（可重复）")
+    ap.add_argument("--allow-shell", action="store_true",
+                    help="不禁止桌面外壳（explorer/任务栏/开始菜单/搜索），"
+                         "需要点头脑打开新程序时用；默认禁止")
     ap.add_argument("--seconds", type=float, default=SECONDS)
     ap.add_argument("--strip-speaker", action="store_true", help="去掉 App 加的「说话人：」前缀")
+    ap.add_argument("--auto-confirm", action="store_true",
+                    help="无头客户端自动答应 brain 的确认请求（坐标点击等不再因无人应答而停）")
     ap.add_argument("--client-extra", default="",
                     help="额外传给客户端的参数（本地联调：--client-extra \"--fake\"）")
     a = ap.parse_args(argv)
     HUB_TOKEN, CLIENT_EXE, BRAIN_URL, BRAIN_PORT = a.token, a.client, a.brain_url, a.brain_port
     CLIENT_MODE, PRIVATE_APP, SECONDS, STRIP_SPEAKER = a.mode, a.private, a.seconds, a.strip_speaker
     CLIENT_EXTRA = a.client_extra.split() if a.client_extra else []
+    AUTO_CONFIRM = a.auto_confirm
+
+    BLOCK_APPS = compose_block_apps(a.block_app, a.allow_app, a.allow_shell)
+    seen = set(BLOCK_APPS)
+    priv = _norm_app(PRIVATE_APP)
+    if priv and priv in seen:
+        print(f"[hub] 警告：--private {PRIVATE_APP} 在禁止列表里，客户端会拒绝启动；请用 --allow-app 移除或换应用",
+              file=sys.stderr, flush=True)
 
     BRIDGE.start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
+    scope = f"private={PRIVATE_APP}" if PRIVATE_APP else f"allow-any blocked={len(BLOCK_APPS)}"
     print(f"[hub] http://{a.host}:{a.port}  client={CLIENT_EXE} mode={CLIENT_MODE} "
-          f"private={PRIVATE_APP or '-'} brain_control_port={BRAIN_PORT}", flush=True)
+          f"{scope} brain_control_port={BRAIN_PORT}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
